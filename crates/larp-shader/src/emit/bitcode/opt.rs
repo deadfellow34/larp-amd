@@ -85,6 +85,8 @@ pub(crate) struct Usage {
     pub heap_views: bool,
     /// A handle from the sampler heap.
     pub heap_samplers: bool,
+    /// A 16-bit integer or float, as a result or an operand.
+    pub native16: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
 }
@@ -1041,6 +1043,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let short = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Int(16) | TypeDef::Half);
         // The first field of a handle's annotation: its kind, with the UAV
         // bit; the second: the component type and count.
         let annotation = |h: V| -> Option<(i64, i64)> {
@@ -1069,7 +1072,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native16 |= short(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let t = self.type_of(v);
+                    u.int64 |= wide(t);
+                    u.native16 |= short(t);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };

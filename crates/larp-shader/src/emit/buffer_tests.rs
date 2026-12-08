@@ -1393,4 +1393,760 @@ mod gpu {
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
     }
+
+    // ---- fast floats (`lower::fast_float`) ----
+
+    /// `f` with [`lower::fast_float`] as `on`, on an AMD host ([`lower::host_is_amd`], where
+    /// 16-bit float results are native halves in the fast forms), on this thread.
+    fn with_fast<R>(on: bool, f: impl FnOnce() -> R) -> R {
+        let was = lower::TEST_FAST_FLOAT.replace(Some(on));
+        let amd = lower::TEST_HOST_AMD.replace(Some(true));
+        let r = f();
+        lower::TEST_FAST_FLOAT.set(was);
+        lower::TEST_HOST_AMD.set(amd);
+        r
+    }
+
+    /// VOP2 `op vdst, src0, vsrc1` (`src0`: 0..105 = SGPR, 128.. inline constants, 255 =
+    /// literal, 256..511 = VGPR).
+    const fn vop2(op: u32, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+        op << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    /// VOP3 `op vdst, src0, src1, src2` with `abs`/`neg` bits per source, `opsel` and clamp.
+    const fn vop3(op: u32, vdst: u8, src: [u16; 3], abs: u8, neg: u8, opsel: u8, clamp: bool) -> [u32; 2] {
+        [
+            0x35 << 26 | op << 16 | (clamp as u32) << 15 | (opsel as u32 & 0xF) << 11 | (abs as u32 & 7) << 8 | vdst as u32,
+            (neg as u32 & 7) << 29 | (src[2] as u32) << 18 | (src[1] as u32) << 9 | src[0] as u32,
+        ]
+    }
+
+    const F_INF: u32 = 0x7F80_0000;
+    const F_NAN: u32 = 0x7FC0_0000;
+
+    /// Operands for two-operand float tests: zeros, infinities, NaNs (quiet, signalling,
+    /// negative), denormals, ordinary values and extremes, of both signs.
+    fn float_operands() -> Vec<u32> {
+        let mut v = vec![0, F_INF, F_NAN, 0x7F80_0001, 0x7FFF_FFFF, 1, 0x7F_FFFF, 0x80_0000, 0x3F80_0000, 0x40A0_0000];
+        v.extend([0x3EAA_AAAB, 0x7F7F_FFFF, 0x5F80_0000, 0x1F80_0000, 0x4049_0FDB, 0x3380_0000, 0x0080_0001]);
+        let neg: Vec<u32> = v.iter().map(|x| x | 0x8000_0000).collect();
+        v.extend(neg);
+        v
+    }
+
+    /// Every pair of [`float_operands`] (both orders), with `c` from `thirds`.
+    fn float_cases(thirds: &[u32]) -> Vec<[u32; 4]> {
+        let ops = float_operands();
+        let mut cases = Vec::new();
+        for &a in &ops {
+            for &b in &ops {
+                for &c in thirds {
+                    cases.push([a, b, c, 0]);
+                }
+            }
+        }
+        cases
+    }
+
+    /// A NaN f32.
+    fn f_nan(x: u32) -> bool {
+        x & 0x7FFF_FFFF > F_INF
+    }
+
+    /// Whether `fast` is `exact` up to the sign of a zero and a NaN's bits.
+    fn same_f32(fast: u32, exact: u32) -> bool {
+        fast == exact || (fast & 0x7FFF_FFFF == 0 && exact & 0x7FFF_FFFF == 0) || (f_nan(fast) && f_nan(exact))
+    }
+
+    /// Runs `body` ([`build_valu_cs`]) in its fast and its console-exact forms over `cases` on
+    /// the hardware adapter and WARP, and asserts `allowed(case, fast, exact)` for each; the
+    /// two forms are different programs unless `same_program`.
+    fn fast_against_exact(body: &[u32], cases: &[[u32; 4]], same_program: bool, allowed: impl Fn([u32; 4], u32, u32) -> bool) {
+        let fast = with_fast(true, || build_valu_cs(body));
+        let exact = with_fast(false, || build_valu_cs(body));
+        assert_eq!(fast.dxil == exact.dxil, same_program, "the fast form and the exact one of {body:#010x?}");
+        let mut results = std::collections::HashMap::new();
+        run_cases(&exact, cases, |backend, case, got| {
+            results.insert((backend.to_owned(), case), got);
+        });
+        let mut bad = Vec::new();
+        run_cases(&fast, cases, |backend, case, got| {
+            let want = results[&(backend.to_owned(), case)];
+            if !allowed(case, got, want) {
+                bad.push(format!("{backend} {case:#010x?}: fast {got:#010x}, exact {want:#010x}"));
+            }
+        });
+        assert!(bad.is_empty(), "{} not allowed: {:?}", bad.len(), &bad[..bad.len().min(12)]);
+    }
+
+    /// What a fast legacy multiply (`a × b`) may give where the exact one gives `exact`: its
+    /// bits up to the sign of a zero and a NaN's bits, or +0 where a NaN operand makes it NaN.
+    fn legacy_allowed(a: u32, b: u32, fast: u32, exact: u32) -> bool {
+        same_f32(fast, exact) || (f_nan(exact) && (f_nan(a) || f_nan(b)) && fast == 0)
+    }
+
+    /// Fast legacy multiplies (`v_mul_legacy_f32`, `v_mad_legacy_f32`, `v_mac_legacy_f32`) give
+    /// the exact form's bits but the sign of a zero, NaN bits, and +0 for a NaN times a
+    /// number other than zero (NaN on the console): 0 × ±inf and 0 × NaN stay +0, in either
+    /// order, on the hardware adapter and on WARP.
+    #[test]
+    fn fast_legacy_multiplies_differ_only_where_allowed() {
+        let cases = float_cases(&[0]);
+        fast_against_exact(&[vop2(0x07, 0, vgpr(1), 2)], &cases, false, |k, f, e| legacy_allowed(k[0], k[1], f, e));
+        // a × b + c, and the accumulating form (v0 = c first).
+        let cases = float_cases(&[0, 0x8000_0000, 0x3F80_0000, F_INF | 0x8000_0000, F_NAN]);
+        let allowed = |k: [u32; 4], f: u32, e: u32| {
+            // The sum carries a product NaN made +0 into c (or c's NaN).
+            same_f32(f, e) || (f_nan(e) && (f_nan(k[0]) || f_nan(k[1])))
+        };
+        fast_against_exact(&vop3(0x140, 0, [vgpr(1), vgpr(2), vgpr(3)], 0, 0, 0, false), &cases, false, allowed);
+        fast_against_exact(&[vop1(0x001, 0, vgpr(3)), vop2(0x06, 0, vgpr(1), 2)], &cases, false, allowed);
+    }
+
+    /// A legacy multiply by a normal constant (a literal, an inline constant, a negated one) is
+    /// the plain product in the fast forms, by a zero constant +0; one by an infinity takes the
+    /// general fast form.
+    #[test]
+    fn fast_legacy_multiplies_by_constants() {
+        let cases: Vec<[u32; 4]> = float_operands().into_iter().map(|a| [a, 0, 0, 0]).collect();
+        let by = |k: u32| move |c: [u32; 4], f: u32, e: u32| legacy_allowed(c[0], k, f, e);
+        fast_against_exact(&[vop2(0x07, 0, 255, 1), 0x4020_0000], &cases, false, by(0x4020_0000));
+        fast_against_exact(&[vop2(0x07, 0, 255, 1), 0x0080_0000], &cases, false, by(0x0080_0000));
+        // -0.5 (inline 0.5 negated) × a.
+        fast_against_exact(&vop3(0x107, 0, [240, vgpr(1), 0], 0, 1, 0, false), &cases, false, by(0xBF00_0000));
+        fast_against_exact(&[vop2(0x07, 0, 255, 1), F_INF], &cases, false, by(F_INF));
+        // By 0 (inline) and -0 (a literal): +0 both forms.
+        fast_against_exact(&[vop2(0x07, 0, 128, 1)], &cases, true, |_, f, e| f == 0 && e == 0);
+        fast_against_exact(&[vop2(0x07, 0, 255, 1), 0x8000_0000], &cases, true, |_, f, e| f == 0 && e == 0);
+    }
+
+    /// Fast maxima and minima (`v_max_f32`, `v_min_f32`, `v_max3_f32`, `v_min3_f32`) differ from
+    /// the exact ones only in the sign of a zero result (a NaN operand gives the other operand
+    /// in both); the fast median of three (`v_med3_f32`, its NaN tests in other words) is
+    /// the exact one bit for bit.
+    #[test]
+    fn fast_maxima_and_minima_differ_only_in_zero_signs() {
+        let cases = float_cases(&[0]);
+        for op in [0x10, 0x0F] {
+            fast_against_exact(&[vop2(op, 0, vgpr(1), 2)], &cases, false, |_, f, e| same_f32(f, e));
+        }
+        let some = [0, 0x8000_0000, 0x3F80_0000, 0xBF80_0000, F_INF, F_INF | 0x8000_0000, F_NAN, 0xFFC0_0001, 1, 0x3EAA_AAAB, 0x7F7F_FFFF, 0x8000_0001];
+        let mut cases = Vec::new();
+        for &a in &some {
+            for &b in &some {
+                for &c in &some {
+                    cases.push([a, b, c, 0]);
+                }
+            }
+        }
+        for op in [0x154, 0x151] {
+            fast_against_exact(&vop3(op, 0, [vgpr(1), vgpr(2), vgpr(3)], 0, 0, 0, false), &cases, false, |_, f, e| same_f32(f, e));
+        }
+        fast_against_exact(&vop3(0x157, 0, [vgpr(1), vgpr(2), vgpr(3)], 0, 0, 0, false), &cases, false, |_, f, e| f == e);
+    }
+
+    /// Every console program (`*.cdxil`) in `LARP_CHECK_DIR`, translated as on an AMD host with
+    /// 64-lane waves in the form `LARP_FAST_FLOAT` picks, makes a pipeline on the hardware
+    /// adapter (with stubs for the other stages of a draw); the DXIL validator's verdicts are
+    /// counted (it finds signature parts of some draw programs not as it expects, whatever the
+    /// form). With `LARP_CHECK_SAME=1` each translation must also be the `.dxil` beside its
+    /// program (one the same translator dumped).
+    #[test]
+    #[ignore = "offline: LARP_CHECK_DIR holds programs of a private pipeline cache"]
+    fn translations_validate_and_make_pipelines() {
+        use super::super::host::{stub_ps, stub_vs};
+        let Some(dir) = std::env::var_os("LARP_CHECK_DIR").map(std::path::PathBuf::from) else { return };
+        let same = std::env::var("LARP_CHECK_SAME").is_ok_and(|v| v == "1");
+        super::super::set_host_amd(true);
+        super::super::set_host_rdna2(false);
+        super::super::set_host_max_wave(64);
+        let mut v = validator::Validator::load(validator::Validator::default_path().as_deref()).expect("the DXIL validator");
+        let host = device(false).expect("an SM 6.6 hardware device");
+        let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).collect();
+        files.sort();
+        let [mut made, mut bad, mut invalid] = [0usize; 3];
+        let mut slowest = (0.0f64, String::new());
+        for path in files.iter().filter(|p| p.extension().is_some_and(|e| e == "cdxil")) {
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let container = std::fs::read(path).unwrap();
+            let t = match super::super::translate(&container) {
+                Ok(t) => t,
+                Err(e) => {
+                    bad += 1;
+                    println!("{name}: not translated ({e:?})");
+                    continue;
+                }
+            };
+            if same && std::fs::read(path.with_extension("dxil")).ok().as_deref() != Some(&t.dxil[..]) {
+                bad += 1;
+                println!("{name}: not the dumped translation");
+            }
+            let mut copy = t.dxil.clone();
+            if let Err(e) = v.validate(&mut copy) {
+                invalid += 1;
+                println!("{name}: not valid: {e}");
+            }
+            let start = std::time::Instant::now();
+            let r = match t.stage {
+                HwStage::Cs => host.compute_pipeline(&t).map(|_| ()),
+                HwStage::Ps => stub_vs(&t).and_then(|vs| host.pipeline(&vs, &t)).map(|_| ()),
+                HwStage::Ms => host.mesh_pipeline(&t, &stub_ps()).map(|_| ()),
+                _ => host.pipeline(&t, &stub_ps()).map(|_| ()),
+            };
+            let secs = start.elapsed().as_secs_f64();
+            if secs > slowest.0 {
+                slowest = (secs, name.clone());
+            }
+            match r {
+                Ok(()) => {
+                    made += 1;
+                    println!("{name}: pipeline in {secs:.2} s");
+                }
+                Err(e) => {
+                    bad += 1;
+                    println!("{name}: no pipeline: {e}");
+                }
+            }
+        }
+        println!("pipelines {made}, failures {bad}, not valid {invalid}; slowest {:.2} s ({})", slowest.0, slowest.1);
+        assert_eq!(bad, 0);
+    }
+
+    // ---- many cases a dispatch ----
+
+    /// VOP3P `op vdst, src0, src1, src2`: `opsel` (bit k: source k's low result reads its
+    /// high half), `opsel_hi` (likewise for the high result), `neg`, `neg_hi`.
+    #[allow(clippy::too_many_arguments)]
+    const fn vop3p(op: u32, vdst: u8, src: [u16; 3], opsel: u8, opsel_hi: u8, neg: u8, neg_hi: u8, clamp: bool) -> [u32; 2] {
+        [
+            0x33 << 26 | op << 16 | (clamp as u32) << 15 | (opsel_hi as u32 >> 2 & 1) << 14 | (opsel as u32 & 7) << 11
+                | (neg_hi as u32 & 7) << 8 | vdst as u32,
+            (neg as u32 & 7) << 29 | (opsel_hi as u32 & 3) << 27 | (src[2] as u32) << 18 | (src[1] as u32) << 9 | src[0] as u32,
+        ]
+    }
+
+    /// SOP2 `op sdst, ssrc0, ssrc1`.
+    const fn sop2(op: u32, sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+        0b10 << 30 | op << 23 | (sdst as u32) << 16 | (ssrc1 as u32) << 8 | ssrc0 as u32
+    }
+
+    /// An inline integer constant 0..=64 as an operand.
+    const fn int_k(n: u8) -> u16 {
+        128 + n as u16
+    }
+
+    /// The first of 64 threads a group of a console compute program whose operands are made of
+    /// its index `i` (group id x times 64 plus the thread's) and the root constants `k`:
+    /// `v6 = i & 0xFFFF`, `v8 = (k0 + (i >> 16) * k1) & 0xFFFF`, `v9 = (k2 + (i >> 16) * k3) &
+    /// 0xFFFF`; then `body`, then `v0` is stored at dword `i` of the buffer.
+    fn build_batch_cs(body: &[u32]) -> HostShader {
+        let mut words = vec![s_mov_b32(12, 5), s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, sgpr(i)));
+        }
+        words.push(sop2(0x1E, 13, 12, 134)); // s_lshl_b32 s13, s12, 6
+        words.push(vop2(0x25, 5, sgpr(13), 0)); // v_add_nc_u32 v5, s13, v0
+        words.extend([vop2(0x1B, 6, 255, 5), 0xFFFF]); // v_and_b32 v6, 0xFFFF, v5
+        words.push(vop2(0x16, 7, int_k(16), 5)); // v_lshrrev_b32 v7, 16, v5
+        words.extend(vop3(0x143, 8, [vgpr(7), vgpr(2), vgpr(1)], 0, 0, 0, false)); // v_mad_u32_u24 v8, v7, v2, v1
+        words.extend([vop2(0x1B, 8, 255, 8), 0xFFFF]);
+        words.extend(vop3(0x143, 9, [vgpr(7), vgpr(4), vgpr(3)], 0, 0, 0, false)); // v9 = v3 + v7 * v4
+        words.extend([vop2(0x1B, 9, 255, 9), 0xFFFF]);
+        words.push(vop2(0x1A, 10, int_k(2), 5)); // v_lshlrev_b32 v10, 2, v5
+        words.extend_from_slice(body);
+        let mut store = mubuf(0x1C, 0, 10, 8, false, 0);
+        store[0] |= 1 << 12; // offen
+        words.extend(store);
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 7, threads: [64, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let l = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: l.dxil,
+            user_data: l.user_data,
+            static_samplers: Vec::new(),
+            samplers: l.samplers,
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_indexed_views: res.root_indexed_views.clone(),
+            half_views: l.half_views,
+            half_accesses: l.half_accesses,
+            lds_meetings: l.lds_meetings,
+            constant_reads: l.constant_reads,
+            slot_views: l.slot_views,
+        };
+        let mut v = validator::Validator::load(validator::Validator::default_path().as_deref())
+            .expect("the DXIL validator (dxil.dll)");
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+        shader
+    }
+
+    /// Runs `shader` ([`build_batch_cs`]) once per set of root constants, `groups` groups of
+    /// 64 threads each time, on the hardware adapter (`warp` false) or WARP: the buffer's
+    /// dwords after each run. `None` where there is no such SM 6.6 device.
+    fn run_batch(warp: bool, shader: &HostShader, sets: &[[u32; 4]], groups: u32) -> Option<Vec<Vec<u32>>> {
+        let host = match device(warp) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 device (warp {warp}: {e}); skipped");
+                return None;
+            }
+        };
+        let (root, pso) = host.compute_pipeline(shader).expect("compute pipeline");
+        let device = &host.device;
+        let n = u64::from(groups) * 64;
+        let bytes = 4 * n;
+        let mut out = Vec::new();
+        // SAFETY: D3D12 calls on live objects with valid descriptions; the
+        // list's resources outlive its execution (waited for below).
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .expect("queue");
+            let target = buffer(device, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let back = buffer(device, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let strides = buffer(device, 1 << 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut p = std::ptr::null_mut();
+            strides.Map(0, None, Some(&mut p)).expect("map");
+            std::ptr::write_bytes(p.cast::<u8>(), 0, 1 << 16);
+            strides.Unmap(0, None);
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 16,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .expect("heap");
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: n as u32, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                },
+            };
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+            for k in 0..16 {
+                device.CreateUnorderedAccessView(&target, None, Some(&uav), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + k * step });
+            }
+            for set in sets {
+                let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("allocator");
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("list");
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                let mut views: Vec<(u8, u8)> = shader
+                    .root_cbvs
+                    .iter()
+                    .map(|&r| (r, 0))
+                    .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                    .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                    .collect();
+                views.sort_unstable();
+                views.dedup();
+                let mut scratch = Vec::new();
+                for (k, &(slot, kind)) in views.iter().enumerate() {
+                    let param = 1 + k as u32;
+                    match kind {
+                        0 => list.SetComputeRootConstantBufferView(param, zeros.GetGPUVirtualAddress()),
+                        1 if slot == super::super::SLOT_STRIDES => {
+                            list.SetComputeRootShaderResourceView(param, strides.GetGPUVirtualAddress())
+                        }
+                        1 => list.SetComputeRootShaderResourceView(param, zeros.GetGPUVirtualAddress()),
+                        _ => {
+                            let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                            list.SetComputeRootUnorderedAccessView(param, b.GetGPUVirtualAddress());
+                            scratch.push(b);
+                        }
+                    }
+                }
+                let dwords = shader.user_data_dwords().max(1) as usize;
+                let mut ud = vec![0u32; dwords];
+                for u in &shader.user_data {
+                    ud[u.index as usize] = match (u.root, u.slot) {
+                        (RootType::Constants, 0) => set[u.dword as usize],
+                        (RootType::Table, 1) => 0,
+                        (RootType::Other(super::super::shader::USER_GROUP_BASE), _) => 0,
+                        other => panic!("unexpected user data {other:?}"),
+                    };
+                }
+                list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+                list.Dispatch(groups, 1, 1);
+                list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyBufferRegion(&back, 0, &target, 0, bytes);
+                list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                list.Close().expect("close");
+                queue.ExecuteCommandLists(&[Some(list.cast().expect("list"))]);
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+                queue.Signal(&fence, 1).expect("signal");
+                let start = std::time::Instant::now();
+                while fence.GetCompletedValue() < 1 {
+                    if let Err(e) = device.GetDeviceRemovedReason() {
+                        panic!("device removed: {e}");
+                    }
+                    assert!(start.elapsed().as_secs() < 600, "the dispatch did not complete");
+                    std::thread::yield_now();
+                }
+                let mut p = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut p)).expect("map");
+                out.push(std::slice::from_raw_parts(p.cast::<u32>(), n as usize).to_vec());
+                back.Unmap(0, None);
+            }
+        }
+        Some(out)
+    }
+
+    /// The batch harness itself: each thread stores its operands.
+    #[test]
+    fn batch_operands_reach_every_thread() {
+        // v0 = v6 | v8 << 16 (v_lshl_or_b32 v0, v8, 16, v6)
+        let shader = build_batch_cs(&vop3(0x36F, 0, [vgpr(8), int_k(16), vgpr(6)], 0, 0, 0, false));
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let sets = [[5, 3, 0, 0], [0xFFF0, 0x101, 0, 0]];
+        let groups = 2048; // i < 2^17: two values of `j`
+        for warp in [false, true] {
+            let Some(out) = run_batch(warp, &shader, &sets, groups) else { continue };
+            for (set, words) in sets.iter().zip(&out) {
+                for (i, &w) in words.iter().enumerate() {
+                    let i = i as u32;
+                    let want = (i & 0xFFFF) | ((set[0] + (i >> 16) * set[1]) & 0xFFFF) << 16;
+                    assert_eq!(w, want, "warp {warp}: thread {i}");
+                }
+            }
+        }
+    }
+
+    // ---- 16-bit float arithmetic, against exact references ----
+
+    /// The value of a half (exact).
+    fn h2f(h: u32) -> f64 {
+        let (s, e, m) = (h >> 15 & 1, h >> 10 & 31, f64::from(h & 0x3FF));
+        let v = match e {
+            0 => m * 2f64.powi(-24),
+            31 if m == 0.0 => f64::INFINITY,
+            31 => f64::NAN,
+            _ => (1.0 + m / 1024.0) * 2f64.powi(e as i32 - 15),
+        };
+        if s == 1 { -v } else { v }
+    }
+
+    /// `v` (exactly an f64) as a half to nearest even (a NaN: 0x7E00).
+    fn f2h(v: f64) -> u32 {
+        if v.is_nan() {
+            return 0x7E00;
+        }
+        let s = if v.is_sign_negative() { 0x8000 } else { 0 };
+        let a = v.abs();
+        if a >= 65520.0 {
+            return s | 0x7C00;
+        }
+        if a < 2f64.powi(-14) {
+            return s | (a * 2f64.powi(24)).round_ties_even() as u32;
+        }
+        let e = ((a.to_bits() >> 52) & 0x7FF) as i32 - 1023;
+        let q = ((a / 2f64.powi(e) - 1.0) * 1024.0).round_ties_even() as u32;
+        s | ((((e + 15) as u32) << 10) + q)
+    }
+
+    /// `a * b + c` of halves rounded once to nearest even, computed in integers.
+    fn fma_ref(a: u32, b: u32, c: u32) -> u32 {
+        let (fa, fb, fc) = (h2f(a), h2f(b), h2f(c));
+        if !(fa.is_finite() && fb.is_finite() && fc.is_finite()) {
+            return f2h(fa.mul_add(fb, fc));
+        }
+        // In units of 2^-24.
+        let units = |h: u32| -> i128 {
+            let (e, m) = (h >> 10 & 31, i128::from(h & 0x3FF));
+            let mag = if e == 0 { m } else { (m | 0x400) << (e - 1) };
+            if h & 0x8000 != 0 { -mag } else { mag }
+        };
+        // In units of 2^-48.
+        let s = units(a) * units(b) + (units(c) << 24);
+        if s == 0 {
+            return 0;
+        }
+        let sign = if s < 0 { 0x8000 } else { 0 };
+        let m = s.unsigned_abs();
+        let len = 128 - m.leading_zeros();
+        let mut shift = len.saturating_sub(11).max(24);
+        let round = |m: u128, shift: u32| {
+            let q = m >> shift;
+            let rem = m & ((1u128 << shift) - 1);
+            let half = 1u128 << (shift - 1);
+            if rem > half || (rem == half && q & 1 == 1) { q + 1 } else { q }
+        };
+        let mut q = round(m, shift);
+        if q >= 2048 {
+            q >>= 1;
+            shift += 1;
+        }
+        let q = q as u32;
+        if q < 1024 {
+            return sign | q;
+        }
+        let e = shift - 23;
+        if e >= 31 {
+            return sign | 0x7C00;
+        }
+        sign | ((e << 10) + (q - 1024))
+    }
+
+    /// Whether `got` is `want` up to what fast floats allow: the sign of a zero, a NaN's bits.
+    fn same_half(got: u32, want: u32) -> bool {
+        let (got, want) = (got & 0xFFFF, want & 0xFFFF);
+        let nan = |h: u32| h & 0x7C00 == 0x7C00 && h & 0x3FF != 0;
+        got == want || (got & 0x7FFF == 0 && want & 0x7FFF == 0) || (nan(got) && nan(want))
+    }
+
+    /// Root constants for [`build_batch_cs`] runs and their groups: `spread` runs of 65,536
+    /// groups, where the first operand takes every half and the second and third 64 values a
+    /// run, spread by odd strides; then runs of 1,024 groups with special second and third
+    /// operands (zeros, denormals, the normal extremes, infinities, NaNs) against every half.
+    fn half_sets(spread: u32) -> Vec<([u32; 4], u32)> {
+        let mut sets: Vec<([u32; 4], u32)> =
+            (0..spread).map(|k| ([k * 1021 + 7, 0x9E37, k * 4093 + 3, 0x5BD1], 65536)).collect();
+        let specials = [0, 0x8000, 1, 0x8001, 0x3FF, 0x400, 0x3C00, 0xBC00, 0x7BFF, 0xFBFF, 0x7C00, 0xFC00, 0x7E00, 0x7D00, 0x3555, 0x0200];
+        for (n, &b) in specials.iter().enumerate() {
+            sets.push(([b, 0, specials[(n * 7 + 3) % specials.len()], 0], 1024));
+        }
+        sets
+    }
+
+    /// What [`half_differences`] found.
+    #[derive(Debug, Default)]
+    struct HalfDifferences {
+        /// Results of the fast form on the hardware adapter that are not the reference's.
+        fast: usize,
+        /// Results of the exact form on the hardware adapter that are not the reference's.
+        exact: usize,
+        /// Results of the fast form on WARP that are not the reference's: all of them, those
+        /// that are not the largest finite half for an infinity, and of these, those that are
+        /// not a last place off.
+        warp: [usize; 3],
+        some: Vec<String>,
+    }
+
+    /// Runs `body` ([`build_batch_cs`]; fast and console-exact forms on the hardware adapter,
+    /// the fast form on WARP) over [`half_sets`] and compares each result's half (`high`: the
+    /// high half of `v0`) with `reference(a, b, c)` for the operands `v6`, `v8` and `v9` held.
+    fn half_differences(body: &[u32], high: bool, spread: u32, reference: impl Fn(u32, u32, u32) -> u32) -> HalfDifferences {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let fast = with_fast(true, || build_batch_cs(body));
+        let exact = with_fast(false, || build_batch_cs(body));
+        assert_ne!(fast.dxil, exact.dxil, "the fast form is the exact one");
+        let mut d = HalfDifferences::default();
+        for (k, (shader, warp)) in [(&fast, false), (&exact, false), (&fast, true)].into_iter().enumerate() {
+            let all = half_sets(spread);
+            for groups in [65536, 1024] {
+                let sets: Vec<[u32; 4]> = all.iter().filter(|s| s.1 == groups).map(|s| s.0).collect();
+                let Some(out) = run_batch(warp, shader, &sets, groups) else { continue };
+                for (set, words) in sets.iter().zip(&out) {
+                    for (i, &w) in words.iter().enumerate() {
+                        let i = i as u32;
+                        let (a, j) = (i & 0xFFFF, i >> 16);
+                        let b = (set[0] + j * set[1]) & 0xFFFF;
+                        let c = (set[2] + j * set[3]) & 0xFFFF;
+                        let got = if high { w >> 16 } else { w & 0xFFFF };
+                        let want = reference(a, b, c);
+                        if same_half(got, want) {
+                            continue;
+                        }
+                        let saturated = want & 0x7FFF == 0x7C00 && got == want - 1;
+                        let last_place = got.abs_diff(want) == 1 && got & 0x7C00 != 0x7C00;
+                        match k {
+                            0 => d.fast += 1,
+                            1 => d.exact += 1,
+                            _ => {
+                                d.warp[0] += 1;
+                                d.warp[1] += usize::from(!saturated);
+                                d.warp[2] += usize::from(!saturated && !last_place);
+                            }
+                        }
+                        if d.some.len() < 8 && k != 1 {
+                            let form = if warp { "fast, warp" } else { "fast, hardware" };
+                            d.some.push(format!("{form}: ({a:#06x}, {b:#06x}, {c:#06x}) gave {got:#06x}, want {want:#06x}"));
+                        }
+                    }
+                }
+            }
+        }
+        d
+    }
+
+    /// Two-operand references: the exact sum, difference, product, maximum and minimum of
+    /// halves (a NaN operand: the other one), rounded to nearest even.
+    fn half_add(a: u32, b: u32, _: u32) -> u32 {
+        f2h(h2f(a) + h2f(b))
+    }
+    fn half_sub(a: u32, b: u32, _: u32) -> u32 {
+        f2h(h2f(a) - h2f(b))
+    }
+    fn half_mul(a: u32, b: u32, _: u32) -> u32 {
+        f2h(h2f(a) * h2f(b))
+    }
+    fn half_max(a: u32, b: u32, _: u32) -> u32 {
+        let (x, y) = (h2f(a), h2f(b));
+        if x.is_nan() || (!y.is_nan() && y > x) { b } else { a }
+    }
+    fn half_min(a: u32, b: u32, _: u32) -> u32 {
+        let (x, y) = (h2f(a), h2f(b));
+        if x.is_nan() || (!y.is_nan() && y < x) { b } else { a }
+    }
+
+    /// Checks `cases` with [`half_differences`]: the fast form gives the reference's bits but
+    /// the sign of a zero and a NaN's bits on the hardware adapter (an AMD card: the forms are
+    /// AMD's); on WARP, whose halves overflow to the largest finite one and whose fused
+    /// multiply-add rounds twice, those differences only. The exact form must match the
+    /// reference too, but for fused multiply-adds (`fused`), which it computes in f32.
+    fn check_halves(cases: Vec<(&str, Vec<u32>, bool, bool, Box<dyn Fn(u32, u32, u32) -> u32>)>) {
+        let mut bad = Vec::new();
+        for (name, body, high, fused, reference) in cases {
+            let d = half_differences(&body, high, 1, reference);
+            println!("{name}: {d:?}");
+            if d.fast != 0 || (!fused && d.exact != 0) || d.warp[if fused { 2 } else { 1 }] != 0 {
+                bad.push(format!("{name}: {d:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// v11 = a | c << 16, v12 = b | a << 16, v13 = c | b << 16 (operands of `v6`, `v8`, `v9`),
+    /// then packed `op` into v0: the low result of (a, b, c), the high of (c, a, b).
+    fn packed_body(op: u32, neg: u8, neg_hi: u8, clamp: bool) -> Vec<u32> {
+        let mut w = vop3(0x36F, 11, [vgpr(9), int_k(16), vgpr(6)], 0, 0, 0, false).to_vec();
+        w.extend(vop3(0x36F, 12, [vgpr(6), int_k(16), vgpr(8)], 0, 0, 0, false));
+        w.extend(vop3(0x36F, 13, [vgpr(8), int_k(16), vgpr(9)], 0, 0, 0, false));
+        w.extend(vop3p(op, 0, [vgpr(11), vgpr(12), vgpr(13)], 0, 0b111, neg, neg_hi, clamp));
+        w
+    }
+
+    /// Fast 16-bit float arithmetic (native halves on AMD) gives the console's bits: sums,
+    /// differences, products, fused multiply-adds, maxima and minima, with source modifiers,
+    /// clamping and either half, against references rounded exactly (and the console-exact
+    /// form, which rounds fused multiply-adds twice).
+    #[test]
+    fn fast_f16_arithmetic_is_the_consoles() {
+        type Case<'a> = (&'a str, Vec<u32>, bool, bool, Box<dyn Fn(u32, u32, u32) -> u32>);
+        let clamp = |h: u32| {
+            let v = h2f(h);
+            f2h(if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) })
+        };
+        let cases: Vec<Case> = vec![
+            ("v_add_f16", vec![vop2(0x32, 0, vgpr(6), 8)], false, false, Box::new(half_add)),
+            ("v_sub_f16", vec![vop2(0x33, 0, vgpr(6), 8)], false, false, Box::new(half_sub)),
+            ("v_subrev_f16", vec![vop2(0x34, 0, vgpr(6), 8)], false, false, Box::new(|a, b, c| half_sub(b, a, c))),
+            ("v_mul_f16", vec![vop2(0x35, 0, vgpr(6), 8)], false, false, Box::new(half_mul)),
+            ("v_fma_f16", vop3(0x34B, 0, [vgpr(6), vgpr(8), vgpr(9)], 0, 0, 0, false).to_vec(), false, true, Box::new(fma_ref)),
+            ("v_fmac_f16", vec![vop1(0x001, 0, vgpr(9)), vop2(0x36, 0, vgpr(6), 8)], false, true, Box::new(fma_ref)),
+            ("v_max_f16", vec![vop2(0x39, 0, vgpr(6), 8)], false, false, Box::new(half_max)),
+            ("v_min_f16", vec![vop2(0x3A, 0, vgpr(6), 8)], false, false, Box::new(half_min)),
+            (
+                "v_max3_f16",
+                vop3(0x354, 0, [vgpr(6), vgpr(8), vgpr(9)], 0, 0, 0, false).to_vec(),
+                false,
+                false,
+                Box::new(|a, b, c| half_max(half_max(a, b, 0), c, 0)),
+            ),
+            (
+                "v_min3_f16",
+                vop3(0x351, 0, [vgpr(6), vgpr(8), vgpr(9)], 0, 0, 0, false).to_vec(),
+                false,
+                false,
+                Box::new(|a, b, c| half_min(half_min(a, b, 0), c, 0)),
+            ),
+            (
+                "v_add_f16 |a| - b, clamped",
+                vop3(0x132, 0, [vgpr(6), vgpr(8), 0], 1, 2, 0, true).to_vec(),
+                false,
+                false,
+                Box::new(move |a, b, c| clamp(half_sub(a & 0x7FFF, b, c))),
+            ),
+            (
+                "v_fma_f16 -a * |b| + c",
+                vop3(0x34B, 0, [vgpr(6), vgpr(8), vgpr(9)], 2, 1, 0, false).to_vec(),
+                false,
+                true,
+                Box::new(|a, b, c| fma_ref(a ^ 0x8000, b & 0x7FFF, c)),
+            ),
+            (
+                // v14 = a << 16 | c; v_mul_f16 v0.hi = v14.hi * b (op_sel source 0 and destination);
+                // v0's low half is c from v9 first.
+                "v_mul_f16 high halves",
+                {
+                    let mut w = vec![vop1(0x001, 0, vgpr(9))];
+                    w.extend(vop3(0x36F, 14, [vgpr(6), int_k(16), vgpr(9)], 0, 0, 0, false));
+                    w.extend(vop3(0x135, 0, [vgpr(14), vgpr(8), 0], 0, 0, 0b1001, false));
+                    w
+                },
+                true,
+                false,
+                Box::new(half_mul),
+            ),
+            ("v_pk_add_f16 low", packed_body(0x0F, 0, 0, false), false, false, Box::new(half_add)),
+            ("v_pk_add_f16 high", packed_body(0x0F, 0, 0, false), true, false, Box::new(|a, b, c| half_add(c, a, b))),
+            ("v_pk_mul_f16 low, -b", packed_body(0x10, 2, 0, false), false, false, Box::new(|a, b, c| half_mul(a, b ^ 0x8000, c))),
+            ("v_pk_mul_f16 high, -c", packed_body(0x10, 0, 1, false), true, false, Box::new(|a, b, c| half_mul(c ^ 0x8000, a, b))),
+            ("v_pk_fma_f16 low", packed_body(0x0E, 0, 0, false), false, true, Box::new(fma_ref)),
+            ("v_pk_fma_f16 high, clamped", packed_body(0x0E, 0, 0, true), true, true, Box::new(move |a, b, c| clamp(fma_ref(c, a, b)))),
+            ("v_pk_max_f16 low", packed_body(0x12, 0, 0, false), false, false, Box::new(half_max)),
+            ("v_pk_min_f16 high", packed_body(0x11, 0, 0, false), true, false, Box::new(|a, b, c| half_min(c, a, b))),
+        ];
+        check_halves(cases);
+    }
+
+    /// Where 16-bit float results round toward zero (MODE written by `s_round_mode`), the fast
+    /// forms are the exact ones.
+    #[test]
+    fn fast_f16_arithmetic_keeps_its_form_rounding_toward_zero() {
+        let round_toward_zero = 0x17F << 23 | 0x24 << 16 | 0xC; // s_round_mode 0xc
+        for body in [
+            vec![round_toward_zero, vop2(0x32, 0, vgpr(1), 2)],
+            [vec![round_toward_zero], packed_body(0x0E, 0, 0, false)].concat(),
+        ] {
+            let fast = with_fast(true, || build_batch_cs(&body));
+            let exact = with_fast(false, || build_batch_cs(&body));
+            assert_eq!(fast.dxil, exact.dxil);
+        }
+    }
 }

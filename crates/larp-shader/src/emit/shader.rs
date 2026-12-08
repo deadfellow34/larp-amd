@@ -231,6 +231,9 @@ pub(crate) mod flags {
     pub const ROVS: u64 = 1 << 18;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
+    /// 16-bit types (LowPrecisionPresent), native ones (UseNativeLowPrecision): set together.
+    pub const LOW_PRECISION: u64 = 1 << 5;
+    pub const NATIVE16: u64 = 1 << 23;
 }
 
 pub(crate) struct Types {
@@ -837,6 +840,11 @@ impl Shader {
                 }
             }
         }
+        // 16-bit types where the code written has them (the data layout gives their size).
+        self.m.native16 = self.m.usage().native16;
+        if self.m.native16 {
+            self.flags |= flags::LOW_PRECISION | flags::NATIVE16;
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1181,6 +1189,9 @@ impl Shader {
         }
         if self.flags & flags::INT64 != 0 {
             features |= 0x8000;
+        }
+        if self.flags & flags::NATIVE16 != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;

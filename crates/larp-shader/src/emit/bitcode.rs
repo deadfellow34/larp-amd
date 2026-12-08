@@ -17,6 +17,8 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    /// 16-bit float (`half`).
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -51,6 +53,8 @@ struct Global {
 enum Const {
     Int(i64),
     Float(u32),
+    /// The bits of a `half`.
+    Half(u16),
     Undef,
     Aggregate(Vec<u32>),
 }
@@ -216,6 +220,8 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// The module uses 16-bit types natively: written with their data layout.
+    pub(crate) native16: bool,
 }
 
 impl Module {
@@ -234,6 +240,9 @@ impl Module {
     }
     pub fn int(&mut self, bits: u32) -> Ty {
         self.ty(TypeDef::Int(bits))
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn float(&mut self) -> Ty {
         self.ty(TypeDef::Float)
@@ -290,6 +299,10 @@ impl Module {
         let t = self.float();
         self.constant(t, Const::Float(bits))
     }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Half(bits))
+    }
     pub fn undef(&mut self, ty: Ty) -> V {
         self.constant(ty, Const::Undef)
     }
@@ -310,6 +323,27 @@ impl Module {
         match v {
             V::Const(i) => match self.consts[i as usize].1 {
                 Const::Int(x) => Some(x),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The bits of `v` where it is a float known here: a float constant, an integer constant
+    /// cast to float, or one of them negated (`-0 - k`, as source modifiers negate).
+    pub fn float_bits(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            V::Inst(i) => match &self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, x) if self.types[self.insts[i as usize].ty.0 as usize] == TypeDef::Float => {
+                    self.int_value(*x).map(|k| k as u32)
+                }
+                Op::Bin(Bin::Sub, z, x) if self.float_bits(*z) == Some(0x8000_0000) => {
+                    self.float_bits(*x).map(|k| k ^ 0x8000_0000)
+                }
                 _ => None,
             },
             _ => None,
@@ -896,6 +930,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -925,7 +960,11 @@ impl Module {
         w.record(
             3,
             &chars(
-                "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
+                if self.native16 {
+                    "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+                } else {
+                    "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+                },
             ),
         );
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
@@ -989,6 +1028,7 @@ impl Module {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
+                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
                     let r: Vec<u64> = ids.iter().map(|&i| const_id(i)).collect();
                     w.record(7, &r);
