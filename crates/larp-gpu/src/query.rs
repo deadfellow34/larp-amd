@@ -537,6 +537,8 @@ pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
     if open.is_empty() {
         return;
     }
+    // Occlusion counts the list takes (`crate::host::HostList::empty`).
+    list.other();
     let mut q = list.queries().state();
     for o in &open {
         q.hold(&o.answers);

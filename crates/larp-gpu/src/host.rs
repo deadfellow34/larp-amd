@@ -2252,6 +2252,10 @@ pub(crate) struct HostList {
     /// ([`HostList::texture_writes`]).
     uses_changed: std::sync::atomic::AtomicU64,
     texture_writes: std::sync::atomic::AtomicU64,
+    /// Whether a command [`HostList::untouched`] does not see was recorded since the list was
+    /// cleared: a barrier, a query, a draw or a dispatch ([`HostList::other`], for
+    /// [`HostList::empty`]).
+    others: std::sync::atomic::AtomicBool,
     /// The list that runs just before this one with the fills done on the
     /// card ([`fill_late`]), made when the list first has such fills:
     /// most lists never have one.
@@ -6581,6 +6585,7 @@ impl Host {
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
+                others: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
@@ -8990,15 +8995,41 @@ impl Host {
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
     ) -> windows::core::Result<(Vec<u64>, u64)> {
+        // A probe (`LARP_EXP_EXTRA_LISTS`): an extra list behind each list.
+        let extra = if queue == crate::queues::GRAPHICS { crate::barriers::exp::interleave(lists, ends) } else { None };
+        let (lists, ends): (&[Option<ID3D12CommandList>], &[usize]) = match &extra {
+            Some((l, e)) => (l, e),
+            None => (lists, ends),
+        };
+        // A probe (`LARP_EXP_EXTRA_SUBMITS`): each group's first list in an ExecuteCommandLists call
+        // of its own (no signal between), what a boundary between two calls costs the card.
+        let split = crate::barriers::exp::extra_submits_on() && queue == crate::queues::GRAPHICS;
+        let execute = |group: &[Option<ID3D12CommandList>]| {
+            // SAFETY: closed lists and our queue.
+            unsafe {
+                if split && group.len() > 1 {
+                    self.queues[queue].ExecuteCommandLists(&group[..1]);
+                    crate::barriers::exp::extra_submit();
+                    self.queues[queue].ExecuteCommandLists(&group[1..]);
+                } else {
+                    self.queues[queue].ExecuteCommandLists(group);
+                }
+            }
+        };
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
             crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            execute(&lists[start..end]);
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
+        }
+        if split && lists.len() - start > 1 {
+            crate::cardzones::sending(self, queue);
+            execute(&lists[start..start + 1]);
+            crate::barriers::exp::extra_submit();
+            start += 1;
         }
         let last = self.send_lists(submitted, queue, &lists[start..])?;
         Ok((marks, last))
@@ -9686,6 +9717,7 @@ impl Host {
             if list.released() {
                 crate::allocators::skipped();
             } else {
+                crate::barriers::exp::count_list(list);
                 #[cfg(feature = "diagnostics")]
                 if list.untouched() {
                     crate::allocators::sent_untouched();
@@ -10543,6 +10575,7 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
+        self.others.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -11028,8 +11061,22 @@ impl HostList {
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
+    /// A command [`HostList::untouched`] does not see was recorded: a barrier, a query, a draw or
+    /// a dispatch.
+    #[inline(always)]
+    pub(crate) fn other(&self) {
+        self.others.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the list holds nothing at all: untouched ([`HostList::untouched`]) and no barrier,
+    /// query, draw or dispatch ([`HostList::other`]) either. State set on it does not count.
+    pub(crate) fn empty(&self) -> bool {
+        !self.others.load(Ordering::Relaxed) && self.untouched()
+    }
+
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
+        self.other();
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
@@ -13365,6 +13412,7 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            crate::barriers::exp::probe_line();
             crate::cardzones::report();
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {

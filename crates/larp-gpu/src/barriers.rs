@@ -413,7 +413,7 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
         return;
     }
     match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => record(&list7, &[], barriers),
+        Ok(list7) => record(&list7, &[], barriers, exp::Site::LayerTextures),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
 }
@@ -1011,6 +1011,7 @@ impl Wait {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    list.other();
     #[cfg(feature = "diagnostics")]
     {
         let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
@@ -1024,12 +1025,55 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    let marks = exp::probes() & exp::P_MARKS != 0;
+    if marks {
+        crate::cardzones::own(list, exp::MARK_LAYER_WAIT);
+    }
+    record(&list.list7, &[wait.global()], &[], exp::Site::LayerWait);
+    if marks {
+        crate::cardzones::own(list, exp::MARK_AFTER);
+    }
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
-fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+/// Per report (`crate::cardzones` writes them with `LARP_CARD_TIMES_FILE`): the title's barrier
+/// calls, the global barriers kept of their buffer entries, those of them given any access
+/// (COMMON), and the texture barriers.
+pub(crate) static EXP_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExpBarriers {
+    Normal,
+    None,
+}
+
+/// `LARP_EXP_BARRIERS`: `none` drops the title's buffer barriers (an experiment, wrong).
+pub(crate) fn exp_barriers() -> ExpBarriers {
+    static ON: std::sync::OnceLock<ExpBarriers> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_EXP_BARRIERS").as_deref() {
+        Ok("none") => {
+            tracing::warn!("barriers: LARP_EXP_BARRIERS=none, the title's buffer barriers are dropped (an experiment)");
+            ExpBarriers::None
+        }
+        _ => ExpBarriers::Normal,
+    })
+}
+
+fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture], site: exp::Site) {
+    barrier_call(list7, globals, textures);
+    // The census and the cost probes (`LARP_BARRIER_CENSUS`, `LARP_BARRIER_PROBE`): nothing when unset.
+    if exp::census_on() {
+        exp::census(site, globals, textures);
+    }
+    let probes = exp::probes();
+    if probes & exp::P_EXTRA != 0 {
+        exp::extra(list7, globals, textures, probes);
+    }
+}
+
+/// One `Barrier` call of `globals` and `textures` (not both empty).
+fn barrier_call(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1063,13 +1107,27 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 /// say of each texture (`HostList::stated`). Whether an entry orders
 /// execute-indirect after it.
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
+    list.other();
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
         read.widen();
+        let any_before = read.any_access;
         read.host_access();
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            EXP_COUNTS[0].fetch_add(1, Relaxed);
+            EXP_COUNTS[1].fetch_add(read.kept.len() as u64, Relaxed);
+            EXP_COUNTS[2].fetch_add(u64::from(read.any_access - any_before), Relaxed);
+            EXP_COUNTS[3].fetch_add(read.textures.len() as u64, Relaxed);
+        }
+        // Experiment (`LARP_EXP_BARRIERS=none`): the title's buffer entries are not passed. Wrong
+        // (no ordering of buffer writes before reads); only to measure what they cost the card.
+        if exp_barriers() == ExpBarriers::None {
+            read.kept.clear();
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1096,7 +1154,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            let marks = exp::probes() & exp::P_MARKS != 0;
+            if marks {
+                crate::cardzones::own(list, exp::mark_name(&read.textures));
+            }
+            record(&list.list7, &read.kept, &read.textures, exp::Site::TitleGroups);
+            if marks {
+                crate::cardzones::own(list, exp::MARK_AFTER);
+            }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1134,9 +1199,17 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    list.other();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record(&list.list7, &[FULL], &[]);
+    let marks = exp::probes() & exp::P_MARKS != 0;
+    if marks {
+        crate::cardzones::own(list, exp::MARK_SYNC);
+    }
+    record(&list.list7, &[FULL], &[], exp::Site::TitleSync);
+    if marks {
+        crate::cardzones::own(list, exp::MARK_AFTER);
+    }
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -1146,7 +1219,7 @@ pub(crate) fn sync_wait(list: &HostList) {
 /// `ID3D12GraphicsCommandList7` if that fails (the host device's lists
 /// have the interface, `crate::host` `enhanced_barriers`).
 pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
-    record(&list.cast()?, &[FULL], &[]);
+    record(&list.cast()?, &[FULL], &[], exp::Site::TitleSync);
     Ok(())
 }
 
@@ -1422,6 +1495,630 @@ pub(crate) fn sync_seen(list: &HostList, cache: bool, flags: u32, control: u32, 
             if cache { "0x418 (caches)" } else { "0x420 (wait for earlier work)" }
         )
     });
+}
+
+/// What the host barriers are, and what they cost the card (a perf study):
+/// - `LARP_BARRIER_CENSUS=<file>`: every host `Barrier` call ([`record`]) counted by where it comes from
+///   ([`Site`]) and by its values (global: syncs and accesses; texture: also layouts, the texture's
+///   format and size class, whole or a range, flags), and the title's legacy barrier calls; written to the
+///   file at each card-times report (`LARP_CARD_TIMES`), as a summary line and the full table.
+/// - `LARP_BARRIER_PROBE=<list>`: barriers that change nothing the shaders see, added to measure what
+///   barriers cost: `global2` each global barrier recorded a second time (a second `Barrier` call of
+///   the same values right behind the first); `texsame2` behind each texture barrier that keeps its
+///   layout a second one from its after state to itself; `texchange2` the same behind each that changes
+///   the layout; `roundtrip` behind each that changes the layout (not from UNDEFINED, not discarding)
+///   the change back and the change again; `marks` a card-times mark (a timestamp) before each barrier
+///   call of the title's and the layer's own waits in title lists, named by what the call holds, and
+///   one behind it, so the call's own time on the card is a stretch of its own.
+/// Both cost nothing when unset beyond reading a `OnceLock`.
+pub(crate) mod exp {
+    use super::{
+        ACCESS_COMMON, ACCESS_NO_ACCESS, Global, ID3D12GraphicsCommandList7, LAYOUT_UNDEFINED, SYNC_ALL, SYNC_NONE,
+        Texture,
+    };
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+    use windows::core::Interface;
+
+    /// Where a host `Barrier` call comes from.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub(crate) enum Site {
+        /// The title's barrier groups (and its legacy transitions, recorded as groups).
+        TitleGroups = 0,
+        /// The title's pipeline sync 0x420 (a FULL global barrier).
+        TitleSync = 1,
+        /// The layer's own waits in title lists (`super::Wait`).
+        LayerWait = 2,
+        /// The layer's own texture barriers in its lists (brackets around copies).
+        LayerTextures = 3,
+    }
+    const SITE_NAMES: [&str; 4] = ["title-groups", "title-sync", "layer-wait", "layer-textures"];
+
+    pub(crate) const P_GLOBAL2: u32 = 1;
+    pub(crate) const P_TEXSAME2: u32 = 2;
+    pub(crate) const P_TEXCHANGE2: u32 = 4;
+    pub(crate) const P_ROUNDTRIP: u32 = 8;
+    pub(crate) const P_MARKS: u32 = 16;
+    /// The probes that add barriers ([`extra`]).
+    pub(crate) const P_EXTRA: u32 = P_GLOBAL2 | P_TEXSAME2 | P_TEXCHANGE2 | P_ROUNDTRIP;
+
+    pub(crate) const MARK_SYNC: &str = "barriers (title): pipeline sync, a FULL global barrier";
+    pub(crate) const MARK_LAYER_WAIT: &str = "barriers (layer): its own wait in a title list";
+    pub(crate) const MARK_AFTER: &str = "barriers: behind a barrier call, until the next draw or dispatch";
+    const MARK_GLOBALS: &str = "barriers (title): globals only";
+    const MARK_SAME: &str = "barriers (title): textures, no layout change";
+    const MARK_INIT: &str = "barriers (title): textures, layout changes from UNDEFINED or discarding only";
+    const MARK_CHANGE: &str = "barriers (title): textures, a layout change";
+
+    /// `LARP_BARRIER_PROBE`, as `P_` bits.
+    #[inline(always)]
+    pub(crate) fn probes() -> u32 {
+        static P: OnceLock<u32> = OnceLock::new();
+        *P.get_or_init(|| {
+            let v = std::env::var("LARP_BARRIER_PROBE").unwrap_or_default();
+            let mut p = 0;
+            for t in v.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                p |= match t {
+                    "global2" => P_GLOBAL2,
+                    "texsame2" => P_TEXSAME2,
+                    "texchange2" => P_TEXCHANGE2,
+                    "roundtrip" => P_ROUNDTRIP,
+                    "marks" => P_MARKS,
+                    other => {
+                        tracing::warn!("barriers: LARP_BARRIER_PROBE: unknown probe {other:?}");
+                        0
+                    }
+                };
+            }
+            if p != 0 {
+                tracing::warn!("barriers: LARP_BARRIER_PROBE={v} (probes {p:#x}): extra barriers or marks for measuring");
+            }
+            p
+        })
+    }
+
+    /// The census file (`LARP_BARRIER_CENSUS`), if one is asked for.
+    fn census_path() -> Option<&'static std::path::PathBuf> {
+        static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+        PATH.get_or_init(|| std::env::var_os("LARP_BARRIER_CENSUS").filter(|p| !p.is_empty()).map(Into::into)).as_ref()
+    }
+
+    #[inline(always)]
+    pub(crate) fn census_on() -> bool {
+        census_path().is_some()
+    }
+
+    /// The mark before a title barrier call ([`P_MARKS`]), by what it holds.
+    pub(crate) fn mark_name(textures: &[Texture]) -> &'static str {
+        let change = |t: &&Texture| t.layout[0] != t.layout[1];
+        let init = |t: &Texture| t.layout[0] == LAYOUT_UNDEFINED || t.flags & 1 != 0;
+        if textures.is_empty() {
+            MARK_GLOBALS
+        } else if textures.iter().filter(change).any(|t| !init(t)) {
+            MARK_CHANGE
+        } else if textures.iter().any(|t| t.layout[0] != t.layout[1]) {
+            MARK_INIT
+        } else {
+            MARK_SAME
+        }
+    }
+
+    /// `LARP_EXP_EXTRA_LISTS=1` (a probe of what a boundary between two lists of one
+    /// `ExecuteCommandLists` call costs the card): behind every list sent to the graphics queue in a
+    /// submission's groups (`crate::host::Host::send_groups`), one more list that holds one timestamp
+    /// write (no barrier, no work; a list with nothing in it may be dropped by the driver).
+    pub(crate) fn extra_lists_on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("LARP_EXP_EXTRA_LISTS").is_ok_and(|v| !v.is_empty() && v != "0");
+            if on {
+                tracing::warn!("barriers: LARP_EXP_EXTRA_LISTS: an extra list behind every list of a submission (a probe)");
+            }
+            on
+        })
+    }
+
+    /// The extra lists ([`extra_lists_on`]): closed once, used in turn; so many that one is not sent
+    /// again while it may still run (a frame sends about 220 lists, the card runs at most a few frames
+    /// behind).
+    struct ExtraLists {
+        lists: Vec<windows::Win32::Graphics::Direct3D12::ID3D12CommandList>,
+        next: std::sync::atomic::AtomicUsize,
+        _allocator: windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator,
+        _heap: windows::Win32::Graphics::Direct3D12::ID3D12QueryHeap,
+    }
+    // SAFETY: D3D12 objects are free-threaded; the lists are closed and never recorded again.
+    unsafe impl Send for ExtraLists {}
+    unsafe impl Sync for ExtraLists {}
+
+    const EXTRA_LIST_COUNT: usize = 4096;
+
+    fn extra_lists() -> Option<&'static ExtraLists> {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+            D3D12_QUERY_TYPE_TIMESTAMP, ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12QueryHeap,
+        };
+        static LISTS: OnceLock<Option<ExtraLists>> = OnceLock::new();
+        LISTS
+            .get_or_init(|| {
+                let device = &crate::host::host()?.device;
+                // SAFETY: plain object creation and recording of lists nobody else holds.
+                unsafe {
+                    let allocator: ID3D12CommandAllocator =
+                        device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                    let mut heap: Option<ID3D12QueryHeap> = None;
+                    device
+                        .CreateQueryHeap(
+                            &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 1, NodeMask: 0 },
+                            &mut heap,
+                        )
+                        .ok()?;
+                    let heap = heap?;
+                    let mut lists = Vec::with_capacity(EXTRA_LIST_COUNT);
+                    for _ in 0..EXTRA_LIST_COUNT {
+                        let list: ID3D12GraphicsCommandList =
+                            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).ok()?;
+                        list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                        list.Close().ok()?;
+                        lists.push(list.cast().ok()?);
+                    }
+                    tracing::warn!("barriers: LARP_EXP_EXTRA_LISTS: {EXTRA_LIST_COUNT} extra lists made");
+                    Some(ExtraLists {
+                        lists,
+                        next: std::sync::atomic::AtomicUsize::new(0),
+                        _allocator: allocator,
+                        _heap: heap,
+                    })
+                }
+            })
+            .as_ref()
+    }
+
+    /// Extra lists sent since the last report.
+    static EXTRA_LISTS_SENT: AtomicU64 = AtomicU64::new(0);
+
+    /// `LARP_EXP_EXTRA_SUBMITS=1` (a probe of what a boundary between two `ExecuteCommandLists` calls
+    /// costs the card): each group of a submission's lists on the graphics queue sent as two calls,
+    /// its first list alone and the rest, with no signal between (`crate::host::Host::send_groups`).
+    pub(crate) fn extra_submits_on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("LARP_EXP_EXTRA_SUBMITS").is_ok_and(|v| !v.is_empty() && v != "0");
+            if on {
+                tracing::warn!("barriers: LARP_EXP_EXTRA_SUBMITS: each submission group's first list sent alone (a probe)");
+            }
+            on
+        })
+    }
+
+    /// Calls split off by [`extra_submits_on`] since the last report.
+    static EXTRA_SUBMITS: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn extra_submit() {
+        EXTRA_SUBMITS.fetch_add(1, Relaxed);
+    }
+
+    /// With [`extra_lists_on`]: `lists` with an extra list behind each, and `ends` (places in
+    /// `lists`) moved to match; `None` when off.
+    pub(crate) fn interleave(
+        lists: &[Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList>],
+        ends: &[usize],
+    ) -> Option<(Vec<Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList>>, Vec<usize>)> {
+        if !extra_lists_on() {
+            return None;
+        }
+        let x = extra_lists()?;
+        let mut out = Vec::with_capacity(lists.len() * 2);
+        for l in lists {
+            out.push(l.clone());
+            let i = x.next.fetch_add(1, Relaxed) % x.lists.len();
+            out.push(Some(x.lists[i].clone()));
+        }
+        EXTRA_LISTS_SENT.fetch_add(lists.len() as u64, Relaxed);
+        Some((out, ends.iter().map(|&e| e * 2).collect()))
+    }
+
+    /// Calls, global and texture barriers the probes added since the last report.
+    static EXTRA: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    /// The probes' barriers behind a `Barrier` call of `globals` and `textures` ([`P_EXTRA`]).
+    pub(crate) fn extra(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture], probes: u32) {
+        if probes & P_GLOBAL2 != 0 && !globals.is_empty() {
+            super::barrier_call(list7, globals, &[]);
+            EXTRA[0].fetch_add(1, Relaxed);
+            EXTRA[1].fetch_add(globals.len() as u64, Relaxed);
+        }
+        if probes & (P_TEXSAME2 | P_TEXCHANGE2 | P_ROUNDTRIP) == 0 || textures.is_empty() {
+            return;
+        }
+        let mut again: Vec<Texture> = Vec::new();
+        let mut back: Vec<Texture> = Vec::new();
+        let mut forth: Vec<Texture> = Vec::new();
+        for t in textures {
+            let same = t.layout[0] == t.layout[1];
+            // (An after state with no access holds nothing to order.)
+            let after_held = t.access[1] != ACCESS_NO_ACCESS && t.sync[1] != SYNC_NONE;
+            let wanted = if same { P_TEXSAME2 } else { P_TEXCHANGE2 };
+            if probes & wanted != 0 && after_held {
+                again.push(Texture {
+                    sync: [t.sync[1]; 2],
+                    access: [t.access[1]; 2],
+                    layout: [t.layout[1]; 2],
+                    flags: 0,
+                    ..*t
+                });
+            }
+            if probes & P_ROUNDTRIP != 0
+                && !same
+                && after_held
+                && t.layout[0] != LAYOUT_UNDEFINED
+                && t.flags & 1 == 0
+                && t.access[0] != ACCESS_NO_ACCESS
+                && t.sync[0] != SYNC_NONE
+            {
+                back.push(Texture {
+                    sync: [t.sync[1], t.sync[0]],
+                    access: [t.access[1], t.access[0]],
+                    layout: [t.layout[1], t.layout[0]],
+                    flags: 0,
+                    ..*t
+                });
+                forth.push(Texture { flags: 0, ..*t });
+            }
+        }
+        for set in [&again, &back, &forth] {
+            if !set.is_empty() {
+                super::barrier_call(list7, &[], set);
+                EXTRA[0].fetch_add(1, Relaxed);
+                EXTRA[2].fetch_add(set.len() as u64, Relaxed);
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct GKey {
+        site: u8,
+        sync: [u32; 2],
+        access: [u32; 2],
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct TKey {
+        site: u8,
+        sync: [u32; 2],
+        access: [u32; 2],
+        layout: [u32; 2],
+        format: u8,
+        size: u8,
+        whole: bool,
+        flags: u32,
+    }
+
+    #[derive(Default)]
+    struct Census {
+        calls: [u64; 4],
+        globals: HashMap<GKey, u64>,
+        textures: HashMap<TKey, u64>,
+        legacy_calls: u64,
+        legacy_barriers: u64,
+    }
+
+    static CENSUS: Mutex<Option<Census>> = Mutex::new(None);
+
+    const FORMAT_NAMES: [&str; 7] =
+        ["unknown", "depth", "color-rt", "color-uav", "color-other", "block-compressed", "msaa"];
+    const SIZE_NAMES: [&str; 6] = ["unknown", "<=64Kpx", "<=1Mpx", "<=4Mpx", "<=16Mpx", ">16Mpx"];
+
+    /// A texture's format class and size class (mip 0's pixels, depth slices counted).
+    fn classes(resource: *mut core::ffi::c_void) -> (u8, u8) {
+        // SAFETY: a live texture the caller holds.
+        let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&resource) }) else {
+            return (0, 0);
+        };
+        // SAFETY: a plain query.
+        let d = unsafe { r.GetDesc() };
+        let f = d.Format.0;
+        let format = if d.SampleDesc.Count > 1 {
+            6
+        } else if d.Flags.0 & 0x2 != 0 {
+            1
+        } else if (70..=84).contains(&f) || (94..=99).contains(&f) {
+            5
+        } else if d.Flags.0 & 0x1 != 0 {
+            2
+        } else if d.Flags.0 & 0x4 != 0 {
+            3
+        } else {
+            4
+        };
+        let depth = if d.Dimension.0 == 4 { u64::from(d.DepthOrArraySize) } else { 1 };
+        let px = d.Width * u64::from(d.Height) * depth;
+        let size = match px {
+            0 => 0,
+            1..=65_536 => 1,
+            65_537..=1_048_576 => 2,
+            1_048_577..=4_194_304 => 3,
+            4_194_305..=16_777_216 => 4,
+            _ => 5,
+        };
+        (format, size)
+    }
+
+    /// One host `Barrier` call into the census.
+    pub(crate) fn census(site: Site, globals: &[Global], textures: &[Texture]) {
+        let classes: Vec<(u8, u8)> = textures.iter().map(|t| classes(t.resource)).collect();
+        let mut c = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+        let c = c.get_or_insert_with(Default::default);
+        let s = site as u8;
+        c.calls[site as usize] += 1;
+        for g in globals {
+            *c.globals.entry(GKey { site: s, sync: g.sync, access: g.access }).or_insert(0) += 1;
+        }
+        for (t, &(format, size)) in textures.iter().zip(&classes) {
+            let key = TKey {
+                site: s,
+                sync: t.sync,
+                access: t.access,
+                layout: t.layout,
+                format,
+                size,
+                whole: t.sub[0] == u32::MAX && t.sub[1] == 0,
+                flags: t.flags,
+            };
+            *c.textures.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    /// The title's legacy `ResourceBarrier` call of `n` barriers (UAV and aliasing ones on the host).
+    pub(crate) fn legacy(n: usize) {
+        if !census_on() {
+            return;
+        }
+        let mut c = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+        let c = c.get_or_insert_with(Default::default);
+        c.legacy_calls += 1;
+        c.legacy_barriers += n as u64;
+    }
+
+    /// Access bits that write.
+    const WRITES: u32 = 0x8 | 0x10 | 0x20 | 0x100 | 0x400 | 0x1000 | 0x8000;
+
+    /// Reads only: some access, none of it a write (COMMON is any access, a write among them).
+    fn reads_only(access: u32) -> bool {
+        access != ACCESS_COMMON && access != ACCESS_NO_ACCESS && access & WRITES == 0
+    }
+
+    /// A global barrier's class: 0 FULL (ALL/ALL, COMMON/COMMON), 1 COMMON/COMMON with other syncs,
+    /// 2 read to read (orders nothing: no hazard), 3 read to write or any (a write after a read: an
+    /// execution dependency only), 4 a write or any access before (a flush), 5 other (NO_ACCESS).
+    fn global_class(sync: [u32; 2], access: [u32; 2]) -> usize {
+        if access == [ACCESS_COMMON; 2] {
+            if sync == [SYNC_ALL; 2] { 0 } else { 1 }
+        } else if access.contains(&ACCESS_NO_ACCESS) {
+            5
+        } else if reads_only(access[0]) {
+            if reads_only(access[1]) { 2 } else { 3 }
+        } else {
+            4
+        }
+    }
+    const GLOBAL_CLASSES: [&str; 6] = [
+        "FULL (ALL>ALL, COMMON>COMMON)",
+        "COMMON>COMMON with other syncs",
+        "read>read (no hazard)",
+        "read>write or any (execution only)",
+        "write or any before (flush)",
+        "with NO_ACCESS",
+    ];
+
+    /// A texture barrier's class: 0 same layout, reads before and after (orders nothing), 1 same
+    /// layout, a write or any access on a side, 2 a layout change from UNDEFINED or discarding, 3 a
+    /// layout change into UNDEFINED, 4 another layout change.
+    fn texture_class(k: &TKey) -> usize {
+        if k.layout[0] == k.layout[1] {
+            if reads_only(k.access[0]) && reads_only(k.access[1]) { 0 } else { 1 }
+        } else if k.layout[0] == LAYOUT_UNDEFINED || k.flags & 1 != 0 {
+            2
+        } else if k.layout[1] == LAYOUT_UNDEFINED {
+            3
+        } else {
+            4
+        }
+    }
+    const TEXTURE_CLASSES: [&str; 5] = [
+        "same layout, reads only (no hazard)",
+        "same layout, a write or any access",
+        "layout change from UNDEFINED or discarding",
+        "layout change into UNDEFINED",
+        "layout change",
+    ];
+
+    fn layout_text(l: u32) -> String {
+        if l == LAYOUT_UNDEFINED { "UNDEF".to_owned() } else { l.to_string() }
+    }
+
+    /// Whether title host lists are counted at their submission ([`count_list`]).
+    fn lists_counted() -> bool {
+        census_on() || extra_lists_on() || extra_submits_on()
+    }
+
+    /// Title host lists at their submission since the last frame line: sent, of them untouched
+    /// (`HostList::untouched`), of those with no barrier, query, draw or dispatch either
+    /// (`HostList::empty`).
+    static TITLE_LISTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    /// Title host list `list` is given to its queue: counted by what it holds (with the census or a
+    /// list probe on).
+    ///
+    /// (An experiment that did not send the lists found empty here, `LARP_EXP_SKIP_EMPTY`, was
+    /// removed: with it every captured frame was black. "Empty" by these tests is therefore not
+    /// proof that a list does nothing.)
+    pub(crate) fn count_list(list: &crate::host::HostList) {
+        if !lists_counted() {
+            return;
+        }
+        TITLE_LISTS[0].fetch_add(1, Relaxed);
+        if !list.untouched() {
+            return;
+        }
+        TITLE_LISTS[1].fetch_add(1, Relaxed);
+        if list.empty() {
+            TITLE_LISTS[2].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// At each card-times report: the census since the last (per frame) to its file, with a summary
+    /// line in the log; the probes' added barriers in the log.
+    /// Behind each frame line (with or without card times): the lists and calls the list probes added
+    /// a second since the last line, and the title host lists by what they hold.
+    pub(crate) fn probe_line() {
+        if !lists_counted() {
+            return;
+        }
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let now = std::time::Instant::now();
+        let secs = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now).map_or(0.0, |t| (now - t).as_secs_f64());
+        let (lists, submits) = (EXTRA_LISTS_SENT.swap(0, Relaxed), EXTRA_SUBMITS.swap(0, Relaxed));
+        let titles = TITLE_LISTS.each_ref().map(|a| a.swap(0, Relaxed));
+        if secs > 0.0 {
+            tracing::info!(
+                "list probes a second over {secs:.1} s: extra lists (LARP_EXP_EXTRA_LISTS) {:.1}, extra \
+                 ExecuteCommandLists calls (LARP_EXP_EXTRA_SUBMITS) {:.1}; title host lists {:.1}, untouched {:.1}, \
+                 of those with no barrier, query, draw or dispatch either {:.1}",
+                lists as f64 / secs,
+                submits as f64 / secs,
+                titles[0] as f64 / secs,
+                titles[1] as f64 / secs,
+                titles[2] as f64 / secs
+            );
+        }
+    }
+
+    pub(crate) fn report(frames: f64) {
+        let probes = probes();
+        if probes & P_EXTRA != 0 {
+            let e = EXTRA.each_ref().map(|a| a.swap(0, Relaxed) as f64 / frames);
+            tracing::info!(
+                "barrier probes (LARP_BARRIER_PROBE) per frame over {frames:.0} frames: {:.1} Barrier calls added, \
+                 holding {:.1} global and {:.1} texture barriers",
+                e[0],
+                e[1],
+                e[2]
+            );
+        }
+        let Some(path) = census_path() else {
+            return;
+        };
+        let Some(c) = CENSUS.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let per = |n: u64| n as f64 / frames;
+        let mut gsum = [[0u64; 6]; 4];
+        let mut gall = [0u64; 4];
+        for (k, &n) in &c.globals {
+            gsum[k.site as usize][global_class(k.sync, k.access)] += n;
+            gall[k.site as usize] += n;
+        }
+        let mut tsum = [[0u64; 5]; 4];
+        let mut tall = [0u64; 4];
+        // Layout changes (class 4) by format class and size class; all by format class.
+        let mut by_format = [[0u64; 7]; 5];
+        let mut by_size = [[0u64; 6]; 5];
+        for (k, &n) in &c.textures {
+            let class = texture_class(k);
+            tsum[k.site as usize][class] += n;
+            tall[k.site as usize] += n;
+            by_format[class][k.format as usize] += n;
+            by_size[class][k.size as usize] += n;
+        }
+        let mut text = format!("# census {frames:.0} frames, frame {}\n", crate::frame::current());
+        let mut summary = Vec::new();
+        for s in 0..4 {
+            if c.calls[s] == 0 {
+                continue;
+            }
+            let g: Vec<String> = (0..6)
+                .filter(|&i| gsum[s][i] > 0)
+                .map(|i| format!("{} {:.1}", GLOBAL_CLASSES[i], per(gsum[s][i])))
+                .collect();
+            let t: Vec<String> = (0..5)
+                .filter(|&i| tsum[s][i] > 0)
+                .map(|i| format!("{} {:.1}", TEXTURE_CLASSES[i], per(tsum[s][i])))
+                .collect();
+            let line = format!(
+                "{}: {:.1} calls, {:.1} global [{}], {:.1} texture [{}]",
+                SITE_NAMES[s],
+                per(c.calls[s]),
+                per(gall[s]),
+                g.join(", "),
+                per(tall[s]),
+                t.join(", ")
+            );
+            text.push_str(&format!("S\t{line}\n"));
+            summary.push(line);
+        }
+        for (class, name) in TEXTURE_CLASSES.iter().enumerate() {
+            let f: Vec<String> = (0..7)
+                .filter(|&i| by_format[class][i] > 0)
+                .map(|i| format!("{} {:.1}", FORMAT_NAMES[i], per(by_format[class][i])))
+                .collect();
+            let z: Vec<String> = (0..6)
+                .filter(|&i| by_size[class][i] > 0)
+                .map(|i| format!("{} {:.1}", SIZE_NAMES[i], per(by_size[class][i])))
+                .collect();
+            if !f.is_empty() {
+                text.push_str(&format!("F\t{name}: by format [{}]; by size [{}]\n", f.join(", "), z.join(", ")));
+            }
+        }
+        text.push_str(&format!("L\tlegacy ResourceBarrier calls {:.1}, barriers {:.1}\n", per(c.legacy_calls), per(c.legacy_barriers)));
+        let mut globals: Vec<(GKey, u64)> = c.globals.into_iter().collect();
+        globals.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        for (k, n) in &globals {
+            text.push_str(&format!(
+                "G\t{}\t{:.2}\t{:#x}\t{:#x}\t{:#x}\t{:#x}\t{}\n",
+                SITE_NAMES[k.site as usize],
+                per(*n),
+                k.sync[0],
+                k.sync[1],
+                k.access[0],
+                k.access[1],
+                GLOBAL_CLASSES[global_class(k.sync, k.access)]
+            ));
+        }
+        let mut textures: Vec<(TKey, u64)> = c.textures.into_iter().collect();
+        textures.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        for (k, n) in &textures {
+            text.push_str(&format!(
+                "T\t{}\t{:.2}\t{:#x}\t{:#x}\t{:#x}\t{:#x}\t{}\t{}\t{}\t{}\t{}\t{:#x}\t{}\n",
+                SITE_NAMES[k.site as usize],
+                per(*n),
+                k.sync[0],
+                k.sync[1],
+                k.access[0],
+                k.access[1],
+                layout_text(k.layout[0]),
+                layout_text(k.layout[1]),
+                FORMAT_NAMES[k.format as usize],
+                SIZE_NAMES[k.size as usize],
+                if k.whole { "whole" } else { "range" },
+                k.flags,
+                TEXTURE_CLASSES[texture_class(k)]
+            ));
+        }
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = f.write_all(text.as_bytes());
+        }
+        tracing::info!(
+            "barrier census (LARP_BARRIER_CENSUS) per frame over {frames:.0} frames: {}; legacy ResourceBarrier calls \
+             {:.1} ({:.1} barriers)",
+            summary.join("; "),
+            per(c.legacy_calls),
+            per(c.legacy_barriers)
+        );
+    }
 }
 
 #[cfg(feature = "diagnostics")]

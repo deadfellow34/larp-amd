@@ -750,6 +750,30 @@ struct Gaps {
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
     after: std::collections::HashMap<String, Sum>,
+    /// `inside` and `sent` by the stretch's length ([`GAP_BUCKETS`]).
+    inside_by_length: [Sum; 8],
+    sent_by_length: [Sum; 8],
+}
+
+/// The lengths [`Gaps`] are told apart by, in microseconds: under 2, 2 to 4, ... 128 and more.
+const GAP_BUCKETS: [&str; 8] = ["<2 us", "2-4 us", "4-8 us", "8-16 us", "16-32 us", "32-64 us", "64-128 us", ">=128 us"];
+
+/// The [`GAP_BUCKETS`] place of a stretch of `ticks`, with `per_ms` ticks a millisecond (0: not known).
+fn gap_bucket(ticks: u64, per_ms: u64) -> Option<usize> {
+    if per_ms == 0 {
+        return None;
+    }
+    let us = ticks.saturating_mul(1000) / per_ms;
+    Some(match us {
+        0..=1 => 0,
+        2..=3 => 1,
+        4..=7 => 2,
+        8..=15 => 3,
+        16..=31 => 4,
+        32..=63 => 5,
+        64..=127 => 6,
+        _ => 7,
+    })
 }
 
 impl Sum {
@@ -785,6 +809,9 @@ fn between(queue: usize, late: u64) -> Gaps {
             gaps.all.add(gap);
             let had = if s.sent.submission != 0 && s.sent.submission == spans.submission {
                 gaps.inside.add(gap);
+                if let Some(b) = gap_bucket(gap, late) {
+                    gaps.inside_by_length[b].add(gap);
+                }
                 gap
             } else if s.sent.clock == 0 {
                 gaps.unknown.add(gap);
@@ -793,6 +820,9 @@ fn between(queue: usize, late: u64) -> Gaps {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
                 gaps.sent.add(s.start - cut);
+                if let Some(b) = gap_bucket(s.start - cut, late) {
+                    gaps.sent_by_length[b].add(s.start - cut);
+                }
                 let behind = usize::from(s.sent.behind & 7);
                 gaps.sent_behind[behind].add(s.start - cut);
                 let lead = spans.reach.saturating_sub(s.sent.clock);
@@ -890,6 +920,10 @@ pub(crate) fn report() {
             gap(s, format!("{BETWEEN}: a submission sent and not begun, {}{tag}", behind_name(behind as u8)));
         }
         gap(gaps.unknown, format!("{BETWEEN}: when a submission was sent not read{tag}"));
+        for (b, name) in GAP_BUCKETS.iter().enumerate() {
+            gap(gaps.inside_by_length[b], format!("{BETWEEN}: lists of one submission, {name}{tag}"));
+            gap(gaps.sent_by_length[b], format!("{BETWEEN}: a submission sent and not begun, {name}{tag}"));
+        }
         // What the read-backs of all the lists took, by those measured.
         let mut read = std::mem::take(&mut *READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()));
         (read.ticks, read.stretches) = (read.ticks * PROBE_EVERY, read.stretches * PROBE_EVERY);
@@ -903,6 +937,8 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    write_all_kinds(frames, &all);
+    crate::barriers::exp::report(frames);
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
@@ -931,6 +967,38 @@ pub(crate) fn report() {
              waits put on their queue ahead of them: {}",
             stood.join("; ")
         );
+    }
+}
+
+/// `LARP_CARD_TIMES_FILE=<path>`: every kind of each report, not only the
+/// heaviest forty, appended to the file as a block of tab-separated lines
+/// (ms a frame, stretches a frame, longest stretch in ms, name) under a
+/// line `# report <frames>`, for reading the long tail.
+fn write_all_kinds(frames: f64, all: &[(f64, f64, f64, String)]) {
+    use std::io::Write as _;
+    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(path) = PATH.get_or_init(|| std::env::var_os("LARP_CARD_TIMES_FILE").filter(|p| !p.is_empty()).map(Into::into))
+    else {
+        return;
+    };
+    let c: Vec<f64> = crate::barriers::EXP_COUNTS
+        .iter()
+        .map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames)
+        .collect();
+    let mut text = format!(
+        "# report {frames:.0} frames, frame {}; per frame: title barrier calls {:.1}, global barriers {:.1} ({:.1} \
+         given any access), texture barriers {:.1}\n",
+        crate::frame::current(),
+        c[0],
+        c[1],
+        c[2],
+        c[3]
+    );
+    for (ms, n, longest, name) in all {
+        text.push_str(&format!("{ms:.4}\t{n:.2}\t{longest:.3}\t{name}\n"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(text.as_bytes());
     }
 }
 

@@ -876,6 +876,12 @@ mod tests {
             if wanted != "all" && !all_compute && !wanted.split(',').any(|w| w.trim() == short.as_str()) {
                 continue;
             }
+            // The console program beside its translation: its wave width, VGPRs and code size.
+            let native = larp_shader::Container::parse(container)
+                .ok()
+                .and_then(|c| c.part(larp_shader::FourCC::DXIL).map(|p| p.data.to_vec()))
+                .and_then(|part| larp_shader::native_programs(&part).ok())
+                .and_then(|ps| ps.into_iter().find(|p| !p.code.is_empty()));
             match translate(container) {
                 Ok(t) => {
                     let stage = format!("{:?}", t.stage).to_ascii_lowercase();
@@ -883,6 +889,16 @@ mod tests {
                         continue;
                     }
                     std::fs::write(out.join(format!("{short}.{stage}.dxil")), &t.dxil).unwrap();
+                    std::fs::write(out.join(format!("{short}.{stage}.cdxil")), container).unwrap();
+                    if let Some(n) = &native {
+                        println!(
+                            "{short} {stage}: console wave{} vgprs {} code {} bytes; translated DXIL {} bytes",
+                            if n.wave64 { 64 } else { 32 },
+                            n.vgprs,
+                            n.code.len(),
+                            t.dxil.len()
+                        );
+                    }
                     written += 1;
                 }
                 Err(e) => {
