@@ -5131,6 +5131,9 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if !rtz {
+            return self.f16_bits_nearest(f);
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -5197,6 +5200,56 @@ impl<'a> Lower<'a> {
         let payload = self.s.m.bin(c, Bin::LShr, a, k13);
         let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
         let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let r = self.s.m.select(c, is_nan, nan, r);
+        self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// [`Self::f16_bits`] to nearest even in under half its operations (the title's 16-bit
+    /// math narrows every result, and its heaviest programs spent most of their time here):
+    /// a normal half's exponent is rebased and its mantissa rounded in one sum, clamped to
+    /// infinity; a denormal half is rounded by the host's own f32 addition, to nearest even
+    /// as D3D's and RDNA's are: 0.5 added to a magnitude below 2^-14 rounds it to a multiple
+    /// of 0.5's last place, 2^-24, the smallest half, which the sum's low bits then count
+    /// (0x400 where it rounds up: the smallest normal half). An f32 denormal is zero whether
+    /// the host flushes it or not, as in [`Self::f16_bits`]; a NaN keeps the top of its
+    /// payload, quieted.
+    fn f16_bits_nearest(&mut self, f: V) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k13, k16) = (k(self, 13), k(self, 16));
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, m);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        // Normal halves: less 0x3800_0000 rebases the exponent; 0xFFF and the last kept
+        // bit round to nearest even.
+        let shifted = self.s.m.bin(c, Bin::LShr, a, k13);
+        let one = k(self, 1);
+        let lsb = self.s.m.bin(c, Bin::And, shifted, one);
+        let rebase = k(self, 0xFFFu32.wrapping_sub(0x3800_0000));
+        let up = self.s.m.bin(c, Bin::Add, a, rebase);
+        let up = self.s.m.bin(c, Bin::Add, up, lsb);
+        let normal = self.s.m.bin(c, Bin::LShr, up, k13);
+        let inf = k(self, 0x7C00);
+        let i32t = self.s.t.i32;
+        let normal = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[normal, inf]);
+        // Denormal halves.
+        let magic = self.s.m.f32(0x3F00_0000);
+        let af = self.as_float(a);
+        let sum = self.s.m.bin(c, Bin::Add, af, magic);
+        let sum = self.as_int(sum);
+        let magic = k(self, 0x3F00_0000);
+        let den = self.s.m.bin(c, Bin::Sub, sum, magic);
+        let min_normal = k(self, 0x3880_0000);
+        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
+        let r = self.s.m.select(c, small, den, normal);
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, shifted, low10);
         let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
         let r = self.s.m.select(c, is_nan, nan, r);
         self.s.m.bin(c, Bin::Or, r, sign)

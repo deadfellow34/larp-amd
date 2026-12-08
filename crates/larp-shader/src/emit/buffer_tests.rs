@@ -9,6 +9,10 @@
 //! - d16 data through a typed view of an integer format the program picks
 //!   from the view heap keeps its 16 bits (`lower.rs` `integer_view`,
 //!   `shader.rs` `VIEW_INTEGER`; VIctory 4243a96a).
+//! - 16-bit float results round to nearest even (`lower.rs`
+//!   `f16_bits_nearest`): the method is checked for every f32 magnitude on
+//!   the CPU, by a model of the emitted arithmetic (`u32` integers, one
+//!   `f32` addition), and `v_cvt_f16_f32` on the host GPU and WARP.
 //!
 //! On Windows, synthetic console programs are translated and run on the
 //! host GPU and on WARP, their results compared bit for bit.
@@ -107,6 +111,56 @@ fn normalized_quotients_are_nearest_for_every_code() {
                 assert_eq!(got, want, "norm_quotient: {w}-bit code {a}: {got:#010x}, want {want:#010x}");
             }
         }
+    }
+}
+
+/// `x` as an f16 to nearest even, from its exact value: an f32 denormal is
+/// zero, a NaN the top of its payload, quieted (as RDNA2 converts).
+fn f16_nearest(x: u32) -> u16 {
+    let sign = (x >> 16 & 0x8000) as u16;
+    let a = x & 0x7FFF_FFFF;
+    if a > 0x7F80_0000 {
+        return sign | 0x7E00 | (a >> 13 & 0x3FF) as u16;
+    }
+    if a < 0x80_0000 {
+        return sign;
+    }
+    let v = f64::from(f32::from_bits(a));
+    if v >= 65520.0 {
+        return sign | 0x7C00;
+    }
+    let bits = if v < 2f64.powi(-14) {
+        (v * 2f64.powi(24)).round_ties_even() as u32
+    } else {
+        let e = (a >> 23) as i32 - 127;
+        let q = ((v / 2f64.powi(e) - 1.0) * 1024.0).round_ties_even() as u32;
+        // q of 1024 carries into the exponent.
+        (((e + 15) as u32) << 10) + q
+    };
+    sign | bits as u16
+}
+
+/// A model of `Lower::f16_bits_nearest`.
+fn model_f16_nearest(x: u32) -> u16 {
+    let sign = x >> 16 & 0x8000;
+    let a = x & 0x7FFF_FFFF;
+    let shifted = a >> 13;
+    let normal = a.wrapping_add(0xFFFu32.wrapping_sub(0x3800_0000)).wrapping_add(shifted & 1) >> 13;
+    let normal = normal.min(0x7C00);
+    let den = (f32::from_bits(a) + 0.5).to_bits().wrapping_sub(0x3F00_0000);
+    let r = if a < 0x3880_0000 { den } else { normal };
+    let r = if a > 0x7F80_0000 { shifted & 0x3FF | 0x7E00 } else { r };
+    (r | sign) as u16
+}
+
+/// Every f32 magnitude narrows to the half nearest it by the method
+/// `f16_bits_nearest` emits (signs on the GPU below). Every one of 2^31: run
+/// it with `--release`.
+#[test]
+fn f16_narrowing_is_nearest_for_every_f32() {
+    for x in 0..=0x7FFF_FFFFu32 {
+        let (got, want) = (model_f16_nearest(x), f16_nearest(x));
+        assert_eq!(got, want, "{x:#010x} ({}): {got:#06x}, want {want:#06x}", f32::from_bits(x));
     }
 }
 
@@ -668,6 +722,29 @@ mod gpu {
         }
         let edges = [1, 2, 3, 255, 256, 257, 261, 265, 269, 511, 512, 1000, 0x7FFF, 0x8000, 0x8001, 0xFFFE, 0xFFFF];
         (0..=0xFFFF).step_by(257).chain(edges).collect()
+    }
+
+    /// `v_cvt_f16_f32` rounds to nearest even as the console does
+    /// (`f16_bits_nearest`), on the host's f32 addition: normal, denormal and
+    /// overflowing halves and their ties, f32 denormals, infinities and NaNs,
+    /// of both signs.
+    #[test]
+    fn f16_narrowing_rounds_to_nearest_even_on_the_gpu() {
+        let shader = build_valu_cs(&[vop1(0x00A, 0, vgpr(1))]);
+        let mut mantissas = vec![0x7F_FFFF, 0x40_0000, 0x12_3456, 0x5A_5A5A];
+        for k in 0..23 {
+            mantissas.extend([1 << k, (1 << k) - 1, (3 << k) & 0x7F_FFFF]);
+        }
+        let mut cases = Vec::new();
+        for sign in [0, 0x8000_0000u32] {
+            for e in (0..4).chain(98..=146).chain(253..=255u32) {
+                cases.extend(mantissas.iter().map(|m| [sign | e << 23 | m, 0, 0, 0]));
+            }
+        }
+        run_cases(&shader, &cases, |backend, case, got| {
+            let (got, want) = (got & 0xFFFF, u32::from(super::f16_nearest(case[0])));
+            assert_eq!(got, want, "{backend}: {:#010x} narrowed to {got:#06x}, want {want:#06x}", case[0]);
+        });
     }
 
     /// A normalized format's ends load as exactly 1.0 and -1.0, the signed
